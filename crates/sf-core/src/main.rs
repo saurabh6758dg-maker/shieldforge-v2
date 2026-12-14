@@ -7,6 +7,7 @@ use std::env;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::{FromRawFd, RawFd};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::ptr;
@@ -110,13 +111,76 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
+
+fn load_key_from_file(path: &Path) -> Result<[u8; 32], String> {
+    let meta = fs::metadata(path).map_err(|e| format!("keyfile metadata error: {}", e))?;
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(format!(
+            "insecure keyfile permissions {:04o}; must be 0400 or 0600 (fail-closed)",
+            mode
+        ));
+    }
+    let mut raw = fs::read(path).map_err(|e| format!("keyfile read error: {}", e))?;
+    let res = if raw.len() == 32 {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&raw);
+        Ok(out)
+    } else if let Ok(s) = std::str::from_utf8(&raw) {
+        parse_key_hex(s).ok_or_else(|| "keyfile must be 32 raw bytes or 64 hex chars".to_string())
+    } else {
+        Err("keyfile must be 32 raw bytes or 64 hex chars".to_string())
+    };
+    raw.zeroize();
+    res
+}
+
+fn load_key_from_fd(fd: RawFd) -> Result<[u8; 32], String> {
+    if fd < 3 {
+        return Err("SF_KEY_FD must be >= 3".to_string());
+    }
+    let mut f = unsafe { fs::File::from_raw_fd(fd) };
+    let mut raw = Vec::with_capacity(64);
+    f.read_to_end(&mut raw)
+        .map_err(|e| format!("SF_KEY_FD read error: {}", e))?;
+    let res = if raw.len() == 32 {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&raw);
+        Ok(out)
+    } else if let Ok(s) = std::str::from_utf8(&raw) {
+        parse_key_hex(s).ok_or_else(|| "SF_KEY_FD must provide 32 raw bytes or 64 hex chars".to_string())
+    } else {
+        Err("SF_KEY_FD must provide 32 raw bytes or 64 hex chars".to_string())
+    };
+    raw.zeroize();
+    res
+}
+
+fn load_master_key() -> [u8; 32] {
+    if let Ok(fd_str) = env::var("SF_KEY_FD") {
+        let fd: RawFd = fd_str.parse().expect("SF_KEY_FD must be a valid integer fd");
+        env::remove_var("SF_KEY_FD");
+        return load_key_from_fd(fd).expect("failed to load master key from SF_KEY_FD");
+    }
+    if let Ok(path_str) = env::var("SF_KEY_FILE") {
+        env::remove_var("SF_KEY_FILE");
+        return load_key_from_file(Path::new(&path_str))
+            .expect("failed to load master key from SF_KEY_FILE");
+    }
+    if env::var("SF_DEV_ALLOW_ENV_KEY").as_deref() == Ok("1") {
+        let mut key_hex = env::var("SF_KEY_HEX").expect("SF_KEY_HEX required when SF_DEV_ALLOW_ENV_KEY=1");
+        let raw = parse_key_hex(&key_hex).expect("SF_KEY_HEX must be valid 64-char hex");
+        key_hex.zeroize();
+        env::remove_var("SF_KEY_HEX");
+        return raw;
+    }
+    panic!("No secure key source configured: set SF_KEY_FD or SF_KEY_FILE (0400/0600). Refusing insecure SF_KEY_HEX without SF_DEV_ALLOW_ENV_KEY=1.");
+}
+
 fn main() {
     disable_core_dumps();
 
-    let mut key_hex = env::var("SF_KEY_HEX").expect("SF_KEY_HEX env var required (64 hex chars)");
-    let mac_key_raw = parse_key_hex(&key_hex).expect("SF_KEY_HEX must be valid 64-char hex");
-    key_hex.zeroize();
-    env::remove_var("SF_KEY_HEX");
+    let mac_key_raw = load_master_key();
 
     let locked_key = MlockedKey::new(mac_key_raw);
     let max_entries: usize = env::var("SF_MAX_BURN_ENTRIES")
@@ -182,5 +246,29 @@ fn main() {
             GatewayOutcome::Deny => 0x00,
         };
         let _ = stream.write_all(&[code]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyfile_rejects_world_readable_and_accepts_0400() {
+        let dir = Path::new("/tmp/sf-core-keyfile-test");
+        let _ = fs::remove_dir_all(dir);
+        fs::create_dir_all(dir).unwrap();
+
+        let bad = dir.join("bad.key");
+        fs::write(&bad, [0xABu8; 32]).unwrap();
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_key_from_file(&bad).is_err());
+
+        let good = dir.join("good.key");
+        fs::write(&good, [0xCDu8; 32]).unwrap();
+        fs::set_permissions(&good, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(load_key_from_file(&good).unwrap(), [0xCDu8; 32]);
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

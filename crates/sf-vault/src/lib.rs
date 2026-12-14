@@ -518,3 +518,105 @@ mod proofs {
         assert_ne!(tag, tampered);
     }
 }
+
+/// Pluggable cryptographic entropy source (OS CSPRNG, /dev/hwrng, TPM, or HSM).
+pub trait EntropySource {
+    fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), VaultError>;
+}
+
+/// Operating system CSPRNG backed by kernel getrandom(2).
+#[cfg(not(kani))]
+pub struct OsEntropy;
+
+#[cfg(not(kani))]
+impl EntropySource for OsEntropy {
+    fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), VaultError> {
+        getrandom::fill(dest).map_err(|_| VaultError::RngFailure)
+    }
+}
+
+/// Hardware RNG / TPM character device entropy reader (e.g. /dev/hwrng, /dev/tpmrm0).
+#[cfg(not(kani))]
+pub struct DeviceEntropy {
+    file: File,
+}
+
+#[cfg(not(kani))]
+impl DeviceEntropy {
+    pub fn open(path: &Path) -> Result<Self, VaultError> {
+        let file = File::open(path).map_err(|_| VaultError::RngFailure)?;
+        Ok(Self { file })
+    }
+}
+
+#[cfg(not(kani))]
+impl EntropySource for DeviceEntropy {
+    fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), VaultError> {
+        self.file.read_exact(dest).map_err(|_| VaultError::RngFailure)
+    }
+}
+
+/// Fail-closed dual-source entropy mixer: XOR + BLAKE3 KDF over two independent sources.
+#[cfg(not(kani))]
+pub struct CombinedEntropy<A: EntropySource, B: EntropySource> {
+    primary: A,
+    secondary: B,
+}
+
+#[cfg(not(kani))]
+impl<A: EntropySource, B: EntropySource> CombinedEntropy<A, B> {
+    pub fn new(primary: A, secondary: B) -> Self {
+        Self { primary, secondary }
+    }
+}
+
+#[cfg(not(kani))]
+impl<A: EntropySource, B: EntropySource> EntropySource for CombinedEntropy<A, B> {
+    fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), VaultError> {
+        let mut a = vec![0u8; dest.len()];
+        let mut b = vec![0u8; dest.len()];
+        let r1 = self.primary.fill_bytes(&mut a);
+        let r2 = self.secondary.fill_bytes(&mut b);
+        if r1.is_err() || r2.is_err() {
+            wipe_slice(&mut a);
+            wipe_slice(&mut b);
+            return Err(VaultError::RngFailure);
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(ENTROPY_MIX_TAG);
+        hasher.update(&a);
+        hasher.update(&b);
+        let mut xof = hasher.finalize_xof();
+        xof.fill(dest);
+        for i in 0..dest.len() {
+            dest[i] ^= a[i] ^ b[i];
+        }
+        wipe_slice(&mut a);
+        wipe_slice(&mut b);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, not(kani)))]
+mod entropy_tests {
+    use super::*;
+
+    struct FailingRng;
+    impl EntropySource for FailingRng {
+        fn fill_bytes(&mut self, _dest: &mut [u8]) -> Result<(), VaultError> {
+            Err(VaultError::RngFailure)
+        }
+    }
+
+    #[test]
+    fn combined_entropy_mixes_and_fails_closed_on_broken_source() {
+        let mut mixed = CombinedEntropy::new(OsEntropy, OsEntropy);
+        let mut out = [0u8; 64];
+        mixed.fill_bytes(&mut out).unwrap();
+        assert!(out.iter().any(|&b| b != 0));
+
+        let mut broken = CombinedEntropy::new(OsEntropy, FailingRng);
+        let mut out2 = [0u8; 32];
+        assert_eq!(broken.fill_bytes(&mut out2), Err(VaultError::RngFailure));
+    }
+}
