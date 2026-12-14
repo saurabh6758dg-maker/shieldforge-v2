@@ -21,3 +21,6 @@ panic = "abort"
 lto = true
 codegen-units = 1
 strip = true
+
+[patch.crates-io]
+libcrux-platform = { path = "patches/libcrux-platform" }

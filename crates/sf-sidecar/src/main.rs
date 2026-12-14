@@ -7,13 +7,20 @@ use sf_pqc::{
 use sf_wire::{encode_frame, hash_params, FRAME_LEN, MAX_PARAMS_LEN, TOKEN_LEN};
 use std::collections::HashMap;
 use std::env;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, Semaphore};
+use tokio::time::timeout;
 
 const MAX_HTTP_REQ: usize = 4096;
 const MAX_CACHE_ENTRIES: usize = 4096;
 const CACHE_TTL_SECS: u64 = 5;
+const MAX_ACTIVE_HTTP: usize = 512;
+const HTTP_READ_DEADLINE: Duration = Duration::from_millis(500);
+const EDGE_IO_DEADLINE: Duration = Duration::from_secs(1);
+const UPSTREAM_DEADLINE: Duration = Duration::from_secs(2);
 
 const PQC_KNOCK: &[u8; 8] = b"SF02PQC1";
 const SERVER_HELLO_LEN: usize = MLKEM1024_PK_LEN + X25519_PK_LEN;
@@ -47,39 +54,41 @@ impl PqcEdgeClient {
         }
     }
 
-    fn connect(&self) -> Option<(TcpStream, HybridSession)> {
-        let mut edge = TcpStream::connect(&self.edge_addr).ok()?;
-        let _ = edge.set_nodelay(true);
-        let _ = edge.set_read_timeout(Some(Duration::from_secs(1)));
-        let _ = edge.set_write_timeout(Some(Duration::from_secs(1)));
+    async fn connect(&self) -> Option<(TcpStream, HybridSession)> {
+        timeout(EDGE_IO_DEADLINE, async {
+            let mut edge = TcpStream::connect(&self.edge_addr).await.ok()?;
+            let _ = edge.set_nodelay(true);
 
-        edge.write_all(PQC_KNOCK).ok()?;
+            edge.write_all(PQC_KNOCK).await.ok()?;
 
-        let mut hello_buf = [0u8; SERVER_HELLO_LEN];
-        edge.read_exact(&mut hello_buf).ok()?;
-        let mut kem_pk = [0u8; MLKEM1024_PK_LEN];
-        kem_pk.copy_from_slice(&hello_buf[..MLKEM1024_PK_LEN]);
-        let mut x25519_pk = [0u8; X25519_PK_LEN];
-        x25519_pk.copy_from_slice(&hello_buf[MLKEM1024_PK_LEN..]);
+            let mut hello_buf = [0u8; SERVER_HELLO_LEN];
+            edge.read_exact(&mut hello_buf).await.ok()?;
+            let mut kem_pk = [0u8; MLKEM1024_PK_LEN];
+            kem_pk.copy_from_slice(&hello_buf[..MLKEM1024_PK_LEN]);
+            let mut x25519_pk = [0u8; X25519_PK_LEN];
+            x25519_pk.copy_from_slice(&hello_buf[MLKEM1024_PK_LEN..]);
 
-        let (cli_hs, session) = client_connect(&ServerHello { kem_pk, x25519_pk }).ok()?;
-        let mut cli_buf = [0u8; CLIENT_HELLO_LEN];
-        cli_buf[..MLKEM1024_CT_LEN].copy_from_slice(&cli_hs.kem_ct);
-        cli_buf[MLKEM1024_CT_LEN..].copy_from_slice(&cli_hs.x25519_pk);
-        edge.write_all(&cli_buf).ok()?;
+            let (cli_hs, session) = client_connect(&ServerHello { kem_pk, x25519_pk }).ok()?;
+            let mut cli_buf = [0u8; CLIENT_HELLO_LEN];
+            cli_buf[..MLKEM1024_CT_LEN].copy_from_slice(&cli_hs.kem_ct);
+            cli_buf[MLKEM1024_CT_LEN..].copy_from_slice(&cli_hs.x25519_pk);
+            edge.write_all(&cli_buf).await.ok()?;
 
-        eprintln!(
-            "[sf-sidecar PID={}] PQC hybrid tunnel established -> {}",
-            std::process::id(),
-            self.edge_addr
-        );
-        Some((edge, session))
+            eprintln!(
+                "[sf-sidecar PID={}] PQC hybrid tunnel established -> {}",
+                std::process::id(),
+                self.edge_addr
+            );
+            Some((edge, session))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
-    /// Ratcheted PQC request -> returns (decision_byte, ratchet_counter_after_step).
-    fn query(&mut self, frame: &[u8; FRAME_LEN]) -> Option<(u8, u64)> {
+    async fn query(&mut self, frame: &[u8; FRAME_LEN]) -> Option<(u8, u64)> {
         if self.conn.is_none() {
-            self.conn = self.connect();
+            self.conn = self.connect().await;
         }
         let (stream, session) = self.conn.as_mut()?;
 
@@ -87,16 +96,23 @@ impl PqcEdgeClient {
             self.conn = None;
             return None;
         };
-        if ct_frame.len() != SEALED_FRAME_LEN || stream.write_all(&ct_frame).is_err() {
+        if ct_frame.len() != SEALED_FRAME_LEN {
             self.conn = None;
             return None;
         }
 
-        let mut ct_resp = [0u8; SEALED_DECISION_LEN];
-        if stream.read_exact(&mut ct_resp).is_err() {
+        let io_res = timeout(EDGE_IO_DEADLINE, async {
+            stream.write_all(&ct_frame).await.ok()?;
+            let mut ct_resp = [0u8; SEALED_DECISION_LEN];
+            stream.read_exact(&mut ct_resp).await.ok()?;
+            Some(ct_resp)
+        })
+        .await;
+
+        let Ok(Some(ct_resp)) = io_res else {
             self.conn = None;
             return None;
-        }
+        };
 
         let Ok(pt_resp) = session.recv.open(&ct_resp) else {
             self.conn = None;
@@ -131,155 +147,157 @@ fn decode_hex_token(hex: &str) -> Option<[u8; TOKEN_LEN]> {
     Some(out)
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttp> {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 512];
-    let mut header_end = None;
+async fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttp> {
+    // Hard total 500ms deadline for the entire HTTP headers + body (defeats Slowloris).
+    timeout(HTTP_READ_DEADLINE, async {
+        let mut buf = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 512];
+        let mut header_end = None;
 
-    while buf.len() < MAX_HTTP_REQ {
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = Some(pos + 4);
-            break;
-        }
-    }
-
-    let body_start = header_end?;
-    let header_str = std::str::from_utf8(&buf[..body_start - 4]).ok()?;
-    let mut lines = header_str.split("\r\n");
-    let req_line = lines.next()?;
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next()?;
-    let path = parts.next()?;
-    let _version = parts.next()?;
-
-    if method != "POST" || parts.next().is_some() {
-        return None;
-    }
-    let action_id: u16 = path.strip_prefix("/action/")?.parse().ok()?;
-
-    let mut content_len: usize = 0;
-    let mut token_hex: Option<&str> = None;
-
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().ok()?;
-            } else if k.eq_ignore_ascii_case("x-sf-token") {
-                token_hex = Some(v.trim());
+        while buf.len() < MAX_HTTP_REQ {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                break;
             }
         }
-    }
 
-    if content_len > MAX_PARAMS_LEN {
-        return None;
-    }
-    let raw_token = decode_hex_token(token_hex?)?;
+        let body_start = header_end?;
+        let header_str = std::str::from_utf8(&buf[..body_start - 4]).ok()?;
+        let mut lines = header_str.split("\r\n");
+        let req_line = lines.next()?;
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next()?;
+        let path = parts.next()?;
+        let _version = parts.next()?;
 
-    while buf.len() < body_start + content_len {
-        let need = (body_start + content_len - buf.len()).min(chunk.len());
-        let n = stream.read(&mut chunk[..need]).ok()?;
-        if n == 0 {
+        if method != "POST" || parts.next().is_some() {
             return None;
         }
-        buf.extend_from_slice(&chunk[..n]);
-    }
+        let action_id: u16 = path.strip_prefix("/action/")?.parse().ok()?;
 
-    if buf.len() != body_start + content_len {
-        return None;
-    }
+        let mut content_len: usize = 0;
+        let mut token_hex: Option<&str> = None;
 
-    Some(ParsedHttp {
-        action_id,
-        raw_token,
-        body: buf[body_start..body_start + content_len].to_vec(),
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().ok()?;
+                } else if k.eq_ignore_ascii_case("x-sf-token") {
+                    token_hex = Some(v.trim());
+                }
+            }
+        }
+
+        if content_len > MAX_PARAMS_LEN {
+            return None;
+        }
+        let raw_token = decode_hex_token(token_hex?)?;
+
+        while buf.len() < body_start + content_len {
+            let need = (body_start + content_len - buf.len()).min(chunk.len());
+            let n = stream.read(&mut chunk[..need]).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+
+        if buf.len() != body_start + content_len {
+            return None;
+        }
+
+        Some(ParsedHttp {
+            action_id,
+            raw_token,
+            body: buf[body_start..body_start + content_len].to_vec(),
+        })
     })
+    .await
+    .ok()
+    .flatten()
 }
 
-fn forward_upstream(upstream_addr: &str, action_id: u16, body: &[u8]) -> Option<Vec<u8>> {
-    let mut up = TcpStream::connect(upstream_addr).ok()?;
-    let _ = up.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = up.set_write_timeout(Some(Duration::from_secs(1)));
+async fn forward_upstream(upstream_addr: &str, action_id: u16, body: &[u8]) -> Option<Vec<u8>> {
+    timeout(UPSTREAM_DEADLINE, async {
+        let mut up = TcpStream::connect(upstream_addr).await.ok()?;
+        let req_hdr = format!(
+            "POST /action/{} HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            action_id,
+            body.len()
+        );
+        up.write_all(req_hdr.as_bytes()).await.ok()?;
+        up.write_all(body).await.ok()?;
 
-    let req_hdr = format!(
-        "POST /action/{} HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        action_id,
-        body.len()
-    );
-    up.write_all(req_hdr.as_bytes()).ok()?;
-    up.write_all(body).ok()?;
-
-    let mut raw = Vec::new();
-    up.take(65_536).read_to_end(&mut raw).ok()?;
-    let pos = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-    Some(raw[pos + 4..].to_vec())
+        let mut raw = Vec::new();
+        up.take(65_536).read_to_end(&mut raw).await.ok()?;
+        let pos = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+        Some(raw[pos + 4..].to_vec())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
-fn write_deny(stream: &mut TcpStream) {
-    let _ = stream.write_all(
-        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-    );
+async fn write_deny(stream: &mut TcpStream) {
+    let _ = stream
+        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await;
 }
 
-fn write_ok(stream: &mut TcpStream, status_hdr: &str, ratchet_step: u64, body: &[u8]) {
+async fn write_ok(stream: &mut TcpStream, status_hdr: &str, ratchet_step: u64, body: &[u8]) {
     let hdr = format!(
         "HTTP/1.1 200 OK\r\nX-SF-Status: {}\r\nX-SF-PQC-Ratchet-Step: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         status_hdr,
         ratchet_step,
         body.len()
     );
-    let _ = stream.write_all(hdr.as_bytes());
-    let _ = stream.write_all(body);
+    let _ = stream.write_all(hdr.as_bytes()).await;
+    let _ = stream.write_all(body).await;
 }
 
-fn main() {
-    let listen_addr = env::var("SF_SIDECAR_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
-    let edge_addr = env::var("SF_EDGE_ADDR").unwrap_or_else(|_| "127.0.0.1:9000".into());
-    let upstream_addr = env::var("SF_UPSTREAM_ADDR").unwrap_or_else(|_| "127.0.0.1:8081".into());
+async fn handle_http(
+    mut stream: TcpStream,
+    edge_client: Arc<Mutex<PqcEdgeClient>>,
+    cache: Arc<Mutex<HashMap<CacheKey, CachedResp>>>,
+    upstream_addr: Arc<String>,
+) {
+    let Some(req) = read_http_request(&mut stream).await else {
+        write_deny(&mut stream).await;
+        return;
+    };
 
-    let listener = TcpListener::bind(&listen_addr).expect("sf-sidecar bind failed");
-    let mut edge_client = PqcEdgeClient::new(edge_addr.clone());
-    let mut cache: HashMap<CacheKey, CachedResp> = HashMap::new();
+    let Some(frame) = encode_frame(&req.raw_token, req.action_id, &req.body) else {
+        write_deny(&mut stream).await;
+        return;
+    };
+    let Some(params_hash) = hash_params(req.action_id, &req.body) else {
+        write_deny(&mut stream).await;
+        return;
+    };
+    let token_id: [u8; 16] = req.raw_token[4..20].try_into().unwrap();
+    let cache_key: CacheKey = (token_id, req.action_id, params_hash);
+    let now = now_secs();
 
-    eprintln!(
-        "[sf-sidecar PID={}] HTTP/JSON + PQC Ratchet adapter on {} -> edge {} -> upstream {}",
-        std::process::id(),
-        listen_addr,
-        edge_addr,
-        upstream_addr
-    );
+    let edge_res = {
+        let mut client = edge_client.lock().await;
+        client.query(&frame).await
+    };
 
-    for mut stream in listener.incoming().flatten() {
-        let Some(req) = read_http_request(&mut stream) else {
-            write_deny(&mut stream);
-            continue;
-        };
-
-        let Some(frame) = encode_frame(&req.raw_token, req.action_id, &req.body) else {
-            write_deny(&mut stream);
-            continue;
-        };
-        let Some(params_hash) = hash_params(req.action_id, &req.body) else {
-            write_deny(&mut stream);
-            continue;
-        };
-        let token_id: [u8; 16] = req.raw_token[4..20].try_into().unwrap();
-        let cache_key: CacheKey = (token_id, req.action_id, params_hash);
-        let now = now_secs();
-
-        match edge_client.query(&frame) {
-            Some((0x01, step)) => {
-                if let Some(up_body) = forward_upstream(&upstream_addr, req.action_id, &req.body) {
-                    if cache.len() >= MAX_CACHE_ENTRIES {
-                        cache.retain(|_, v| now.saturating_sub(v.stored_at) <= CACHE_TTL_SECS);
+    match edge_res {
+        Some((0x01, step)) => {
+            if let Some(up_body) = forward_upstream(&upstream_addr, req.action_id, &req.body).await {
+                {
+                    let mut map = cache.lock().await;
+                    if map.len() >= MAX_CACHE_ENTRIES {
+                        map.retain(|_, v| now.saturating_sub(v.stored_at) <= CACHE_TTL_SECS);
                     }
-                    if cache.len() < MAX_CACHE_ENTRIES {
-                        cache.insert(
+                    if map.len() < MAX_CACHE_ENTRIES {
+                        map.insert(
                             cache_key,
                             CachedResp {
                                 stored_at: now,
@@ -287,21 +305,71 @@ fn main() {
                             },
                         );
                     }
-                    write_ok(&mut stream, "EXECUTED", step, &up_body);
-                } else {
-                    write_deny(&mut stream);
                 }
+                write_ok(&mut stream, "EXECUTED", step, &up_body).await;
+            } else {
+                write_deny(&mut stream).await;
             }
-            Some((0x02, step)) => {
-                if let Some(entry) = cache.get(&cache_key) {
-                    if now.saturating_sub(entry.stored_at) <= CACHE_TTL_SECS {
-                        write_ok(&mut stream, "CACHED", step, &entry.body);
-                        continue;
-                    }
-                }
-                write_deny(&mut stream);
-            }
-            _ => write_deny(&mut stream),
         }
+        Some((0x02, step)) => {
+            let cached = {
+                let map = cache.lock().await;
+                map.get(&cache_key).and_then(|entry| {
+                    if now.saturating_sub(entry.stored_at) <= CACHE_TTL_SECS {
+                        Some(entry.body.clone())
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(body) = cached {
+                write_ok(&mut stream, "CACHED", step, &body).await;
+            } else {
+                write_deny(&mut stream).await;
+            }
+        }
+        _ => write_deny(&mut stream).await,
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let listen_addr = env::var("SF_SIDECAR_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
+    let edge_addr = env::var("SF_EDGE_ADDR").unwrap_or_else(|_| "127.0.0.1:9000".into());
+    let upstream_addr = Arc::new(
+        env::var("SF_UPSTREAM_ADDR").unwrap_or_else(|_| "127.0.0.1:8081".into()),
+    );
+
+    let listener = TcpListener::bind(&listen_addr)
+        .await
+        .expect("sf-sidecar bind failed");
+    let edge_client = Arc::new(Mutex::new(PqcEdgeClient::new(edge_addr.clone())));
+    let cache = Arc::new(Mutex::new(HashMap::<CacheKey, CachedResp>::new()));
+    let sem = Arc::new(Semaphore::new(MAX_ACTIVE_HTTP));
+
+    eprintln!(
+        "[sf-sidecar PID={}] Async HTTP/JSON + PQC Ratchet adapter on {} -> edge {} -> upstream {} (max_http={})",
+        std::process::id(),
+        listen_addr,
+        edge_addr,
+        upstream_addr,
+        MAX_ACTIVE_HTTP
+    );
+
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let edge_c = Arc::clone(&edge_client);
+        let cache_c = Arc::clone(&cache);
+        let up_c = Arc::clone(&upstream_addr);
+        tokio::spawn(async move {
+            let _permit = permit;
+            handle_http(stream, edge_c, cache_c, up_c).await;
+        });
     }
 }

@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 sf-pqc = { path = "../sf-pqc" }
 sf-wire = { path = "../sf-wire" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
