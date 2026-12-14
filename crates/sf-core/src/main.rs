@@ -1,3 +1,4 @@
+mod sandbox;
 use sf_cap::{
     wal::{WalBurnLedger, WalSubjectSet}, CapabilityCore, GatewayOutcome, SecretKey,
     DEFAULT_MAX_BURN_ENTRIES, DEFAULT_RETRY_WINDOW_SECS,
@@ -220,6 +221,9 @@ fn main() {
         recovered_frozen,
         max_entries
     );
+
+    sandbox::drop_privileges_if_configured();
+    sandbox::install_seccomp_sandbox();
 
     for mut stream in listener.incoming().flatten() {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
