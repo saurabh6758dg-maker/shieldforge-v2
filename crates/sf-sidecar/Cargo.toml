@@ -1,0 +1,9 @@
+[package]
+name = "sf-sidecar"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sf-pqc = { path = "../sf-pqc" }
+sf-wire = { path = "../sf-wire" }
