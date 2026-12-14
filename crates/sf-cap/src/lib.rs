@@ -80,6 +80,9 @@ impl CapToken {
 
 pub trait SecretKey {
     fn as_key_bytes(&self) -> &[u8; 32];
+    fn prev_key_bytes(&self) -> Option<&[u8; 32]> {
+        None
+    }
 }
 
 impl SecretKey for Zeroizing<[u8; 32]> {
@@ -245,8 +248,18 @@ impl<B: BurnLedger, S: SubjectSet, K: SecretKey> CapabilityCore<B, S, K> {
         let Some(token) = CapToken::decode(raw_token) else {
             return GatewayOutcome::Deny;
         };
-        let expected_mac = self.compute_mac(&token.encode_body());
-        let mac_valid = bool::from(expected_mac.ct_eq(&token.mac));
+        let body = token.encode_body();
+        let expected_mac = self.compute_mac(&body);
+        let mut mac_valid = bool::from(expected_mac.ct_eq(&token.mac));
+        if !mac_valid {
+            if let Some(prev) = self.mac_key.prev_key_bytes() {
+                let mut h = blake3::Hasher::new_keyed(prev);
+                h.update(DOMAIN_TAG);
+                h.update(&body);
+                let prev_mac = *h.finalize().as_bytes();
+                mac_valid = bool::from(prev_mac.ct_eq(&token.mac));
+            }
+        }
         self.decide_after_mac(&token, mac_valid, req_action, req_params_hash, now_secs)
     }
 
@@ -656,5 +669,111 @@ mod proofs {
         // Ab koi bhi clock timestamp (chahe NTP rollback karke 1_001 kar de) t1 ko Allow nahi kar sakta
         let arbitrary_now: u64 = kani::any();
         assert_eq!(core.decide_after_mac(&t1, true, 10, [5u8; 32], arbitrary_now), GatewayOutcome::Deny);
+    }
+}
+
+#[cfg(test)]
+mod key_rotation_tests {
+    use super::*;
+
+    #[test]
+    fn key_rotation_accepts_previous_key_token_and_rejects_unknown_key() {
+        struct DualKey {
+            current: [u8; 32],
+            prev: [u8; 32],
+        }
+        impl SecretKey for DualKey {
+            fn as_key_bytes(&self) -> &[u8; 32] {
+                &self.current
+            }
+            fn prev_key_bytes(&self) -> Option<&[u8; 32]> {
+                Some(&self.prev)
+            }
+        }
+
+        let old_issuer = CapabilityCore::new(
+            [0x11; 32],
+            HashBurnLedger::default(),
+            HashSubjectSet::default(),
+            DEFAULT_RETRY_WINDOW_SECS,
+        );
+        let new_issuer = CapabilityCore::new(
+            [0x22; 32],
+            HashBurnLedger::default(),
+            HashSubjectSet::default(),
+            DEFAULT_RETRY_WINDOW_SECS,
+        );
+        let stranger_issuer = CapabilityCore::new(
+            [0x99; 32],
+            HashBurnLedger::default(),
+            HashSubjectSet::default(),
+            DEFAULT_RETRY_WINDOW_SECS,
+        );
+
+        let now = 1_700_000_000;
+        let params_hash = [0x44; 32];
+        let tok_old = old_issuer.mint(CapToken {
+            version: VERSION_V1,
+            flags: FLAG_SINGLE_USE,
+            action_id: 10,
+            token_id: [0x01; 16],
+            subject_hash: [0x02; 16],
+            params_hash,
+            expires_at: now + 300,
+            reserved: [0u8; 20],
+            mac: [0u8; 32],
+        });
+        let tok_new = new_issuer.mint(CapToken {
+            version: VERSION_V1,
+            flags: FLAG_SINGLE_USE,
+            action_id: 10,
+            token_id: [0x03; 16],
+            subject_hash: [0x02; 16],
+            params_hash,
+            expires_at: now + 300,
+            reserved: [0u8; 20],
+            mac: [0u8; 32],
+        });
+        let tok_stranger = stranger_issuer.mint(CapToken {
+            version: VERSION_V1,
+            flags: FLAG_SINGLE_USE,
+            action_id: 10,
+            token_id: [0x04; 16],
+            subject_hash: [0x02; 16],
+            params_hash,
+            expires_at: now + 300,
+            reserved: [0u8; 20],
+            mac: [0u8; 32],
+        });
+
+        fn raw_tok(t: &CapToken) -> Vec<u8> {
+            let mut v = Vec::with_capacity(128);
+            v.extend_from_slice(&t.encode_body());
+            v.extend_from_slice(&t.mac);
+            v
+        }
+
+        let mut verifier = CapabilityCore::with_key_store(
+            DualKey {
+                current: [0x22; 32],
+                prev: [0x11; 32],
+            },
+            HashBurnLedger::default(),
+            HashSubjectSet::default(),
+            DEFAULT_RETRY_WINDOW_SECS,
+        );
+
+        assert_eq!(
+            verifier.authorize_raw(&raw_tok(&tok_old), 10, params_hash, now),
+            GatewayOutcome::AllowExecute
+        );
+        assert_eq!(
+            verifier.authorize_raw(&raw_tok(&tok_new), 10, params_hash, now),
+            GatewayOutcome::AllowExecute
+        );
+        assert_eq!(
+            verifier.authorize_raw(&raw_tok(&tok_stranger), 10, params_hash, now),
+            GatewayOutcome::Deny
+        );
     }
 }

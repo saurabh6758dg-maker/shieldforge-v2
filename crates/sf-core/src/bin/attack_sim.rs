@@ -10,6 +10,29 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const EDGE_ADDR: &str = "127.0.0.1:9000";
 
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+fn load_sealed_key() -> [u8; 32] {
+    if let Ok(path_str) = env::var("SF_KEY_FILE") {
+        let p = Path::new(&path_str);
+        let meta = fs::metadata(p).expect("SF_KEY_FILE metadata failed");
+        let mode = meta.permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0, "SF_KEY_FILE must not be group/world accessible (fail-closed)");
+        let raw = fs::read(p).expect("SF_KEY_FILE read failed");
+        assert_eq!(raw.len(), 32, "SF_KEY_FILE must be exact 32 raw bytes");
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&raw);
+        return out;
+    }
+    if env::var("SF_DEV_ALLOW_ENV_KEY").as_deref() == Ok("1") {
+        return load_sealed_key();
+    }
+    panic!("Set SF_KEY_FILE (0400/0600); SF_KEY_HEX requires SF_DEV_ALLOW_ENV_KEY=1");
+}
+
+#[allow(dead_code)]
 fn parse_key_hex(hex: &str) -> [u8; 32] {
     let bytes = hex.trim().as_bytes();
     assert_eq!(bytes.len(), 64, "SF_KEY_HEX must be 64 hex chars");
@@ -33,7 +56,7 @@ fn send_to_edge(payload: &[u8]) -> Vec<u8> {
 }
 
 fn main() {
-    let mac_key = parse_key_hex(&env::var("SF_KEY_HEX").expect("SF_KEY_HEX missing"));
+    let mac_key = load_sealed_key();
     let minter = CapabilityCore::new(
         mac_key,
         HashBurnLedger::default(),

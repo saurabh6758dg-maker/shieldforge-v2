@@ -59,6 +59,22 @@ impl MlockedKey {
     }
 }
 
+
+struct RotatingMlockedKey {
+    current: MlockedKey,
+    previous: Option<MlockedKey>,
+}
+
+impl SecretKey for RotatingMlockedKey {
+    fn as_key_bytes(&self) -> &[u8; 32] {
+        self.current.as_key_bytes()
+    }
+
+    fn prev_key_bytes(&self) -> Option<&[u8; 32]> {
+        self.previous.as_ref().map(|k| k.as_key_bytes())
+    }
+}
+
 impl SecretKey for MlockedKey {
     fn as_key_bytes(&self) -> &[u8; 32] {
         unsafe { &*(self.ptr as *const [u8; 32]) }
@@ -192,8 +208,10 @@ fn main() {
 
     let mac_key_raw = load_master_key();
 
-    let locked_key = MlockedKey::new(mac_key_raw);
-    let _prev_locked_key = load_prev_key_if_configured();
+    let key_ring = RotatingMlockedKey {
+        current: MlockedKey::new(mac_key_raw),
+        previous: load_prev_key_if_configured(),
+    };
     let max_entries: usize = env::var("SF_MAX_BURN_ENTRIES")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -216,7 +234,7 @@ fn main() {
     let recovered_frozen = frozen_set.recovered_count();
 
     let mut core = CapabilityCore::with_key_store(
-        locked_key,
+        key_ring,
         burn_ledger,
         frozen_set,
         DEFAULT_RETRY_WINDOW_SECS,
