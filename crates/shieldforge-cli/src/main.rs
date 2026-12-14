@@ -215,9 +215,10 @@ fn run_vault_demo() {
     log_rogue.append(b"genesis:shamir-2-of-3");
     log_rogue.append(b"rogue_exfiltrate_request");
 
-    let h1 = log_honest.sign_head([0x77; 16], &[0x33; 32]);
-    let h2 = log_rogue.sign_head([0x77; 16], &[0x33; 32]);
-    assert!(detect_equivocation(&h1, &h2).is_some());
+    let signer = sf_witness::WitnessSigner::from_seed([0x77; 16], &[0x33; 32]);
+    let h1 = signer.sign_head(&log_honest);
+    let h2 = signer.sign_head(&log_rogue);
+    assert!(detect_equivocation(&h1, &h2, signer.verifying_key()).is_some());
     println!("[PASS 3/5] PQ Merkle Transparency Log + Anti-Equivocation Split-View Fraud Proof");
 
     let g1 = [1u8; 16];

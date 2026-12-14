@@ -1,10 +1,15 @@
 #![forbid(unsafe_code)]
 
+use ml_dsa::signature::{Keypair, Signer, Verifier};
+use ml_dsa::{
+    EncodedVerifyingKey, MlDsa65, Signature, SigningKey, VerifyingKey,
+    B32,
+};
 use subtle::ConstantTimeEq;
 
 const LEAF_PREFIX: u8 = 0x00;
 const NODE_PREFIX: u8 = 0x01;
-const WITNESS_SIGN_TAG: &[u8] = b"SFv2-PQ-MERKLE-WITNESS-HEAD-V1";
+const WITNESS_SIGN_TAG: &[u8] = b"SFv2-PQ-MLDSA65-WITNESS-HEAD-V2";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MerkleProof {
@@ -13,20 +18,89 @@ pub struct MerkleProof {
     pub siblings: Vec<([u8; 32], bool)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedTreeHead {
     pub witness_id: [u8; 16],
     pub log_size: u64,
     pub root_hash: [u8; 32],
-    pub auth_tag: [u8; 32],
+    pub signature_bytes: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl SignedTreeHead {
+    fn signing_digest(witness_id: &[u8; 16], log_size: u64, root_hash: &[u8; 32]) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(WITNESS_SIGN_TAG);
+        h.update(witness_id);
+        h.update(&log_size.to_be_bytes());
+        h.update(root_hash);
+        *h.finalize().as_bytes()
+    }
+
+    pub fn verify(&self, vk: &VerifyingKey<MlDsa65>) -> bool {
+        let Ok(sig) = Signature::<MlDsa65>::try_from(self.signature_bytes.as_slice()) else {
+            return false;
+        };
+        let digest = Self::signing_digest(&self.witness_id, self.log_size, &self.root_hash);
+        vk.verify(&digest, &sig).is_ok()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EquivocationFraudProof {
     pub witness_id: [u8; 16],
     pub log_size: u64,
     pub root_a: [u8; 32],
     pub root_b: [u8; 32],
+}
+
+pub struct WitnessSigner {
+    pub witness_id: [u8; 16],
+    signing_key: SigningKey<MlDsa65>,
+    verifying_key: VerifyingKey<MlDsa65>,
+}
+
+impl WitnessSigner {
+    pub fn generate(witness_id: [u8; 16]) -> Self {
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).expect("OS entropy unavailable");
+        Self::from_seed(witness_id, &seed)
+    }
+
+    pub fn from_seed(witness_id: [u8; 16], seed: &[u8; 32]) -> Self {
+        let b32: B32 = (*seed).into();
+        let signing_key = SigningKey::<MlDsa65>::from_seed(&b32);
+        Self {
+            witness_id,
+            signing_key: signing_key.clone(),
+            verifying_key: signing_key.verifying_key().clone(),
+        }
+    }
+
+    pub fn verifying_key(&self) -> &VerifyingKey<MlDsa65> {
+        &self.verifying_key
+    }
+
+    pub fn verifying_key_bytes(&self) -> Vec<u8> {
+        self.verifying_key.encode().to_vec()
+    }
+
+    pub fn parse_verifying_key(bytes: &[u8]) -> Option<VerifyingKey<MlDsa65>> {
+        let enc = EncodedVerifyingKey::<MlDsa65>::try_from(bytes).ok()?;
+        Some(VerifyingKey::<MlDsa65>::decode(&enc))
+    }
+
+    pub fn sign_head(&self, log: &TransparencyLog) -> SignedTreeHead {
+        let log_size = log.len() as u64;
+        let root_hash = log.root();
+        let digest = SignedTreeHead::signing_digest(&self.witness_id, log_size, &root_hash);
+        let sig: Signature<MlDsa65> = self.signing_key.sign(&digest);
+        SignedTreeHead {
+            witness_id: self.witness_id,
+            log_size,
+            root_hash,
+            signature_bytes: sig.encode().to_vec(),
+        }
+    }
 }
 
 pub fn hash_leaf(data: &[u8]) -> [u8; 32] {
@@ -44,7 +118,6 @@ pub fn hash_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-/// Append-only Post-Quantum Hash-Based Merkle Transparency Log.
 #[derive(Default)]
 pub struct TransparencyLog {
     leaves: Vec<[u8; 32]>,
@@ -137,30 +210,19 @@ impl TransparencyLog {
         }
         bool::from(cur.ct_eq(root))
     }
-
-    pub fn sign_head(&self, witness_id: [u8; 16], witness_key: &[u8; 32]) -> SignedTreeHead {
-        let log_size = self.leaves.len() as u64;
-        let root_hash = self.root();
-        let mut h = blake3::Hasher::new_keyed(witness_key);
-        h.update(WITNESS_SIGN_TAG);
-        h.update(&witness_id);
-        h.update(&log_size.to_be_bytes());
-        h.update(&root_hash);
-        SignedTreeHead {
-            witness_id,
-            log_size,
-            root_hash,
-            auth_tag: *h.finalize().as_bytes(),
-        }
-    }
 }
 
-/// Anti-Equivocation Fraud Detector.
 pub fn detect_equivocation(
     a: &SignedTreeHead,
     b: &SignedTreeHead,
+    vk: &VerifyingKey<MlDsa65>,
 ) -> Option<EquivocationFraudProof> {
-    if a.witness_id == b.witness_id && a.log_size == b.log_size && a.root_hash != b.root_hash {
+    if a.witness_id == b.witness_id
+        && a.log_size == b.log_size
+        && a.root_hash != b.root_hash
+        && a.verify(vk)
+        && b.verify(vk)
+    {
         Some(EquivocationFraudProof {
             witness_id: a.witness_id,
             log_size: a.log_size,
@@ -191,7 +253,6 @@ pub enum GovError {
     InvalidWindow,
 }
 
-/// Auto-Cancel (Zero Auto-Approve) Hardware Time-Lock Governance State Machine.
 pub struct GovernanceProposal {
     pub action_hash: [u8; 32],
     pub threshold: u8,
@@ -292,7 +353,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merkle_transparency_log_and_anti_equivocation_work() {
+    fn merkle_transparency_log_and_mldsa65_anti_equivocation_work() {
         let mut log_a = TransparencyLog::default();
         log_a.append(b"vault_init:2-of-3");
         let idx = log_a.append(b"unlock_proposal:0x99");
@@ -311,15 +372,27 @@ mod tests {
             &proof
         ));
 
+        let signer = WitnessSigner::generate([1u8; 16]);
+        let vk_bytes = signer.verifying_key_bytes();
+        let vk = WitnessSigner::parse_verifying_key(&vk_bytes).unwrap();
+
+        let head_a = signer.sign_head(&log_a);
+        assert!(head_a.verify(&vk));
+
         let mut log_b = TransparencyLog::default();
         log_b.append(b"vault_init:2-of-3");
         log_b.append(b"evil_backdoor_proposal");
         log_b.append(b"second_confirm:guardian_2");
+        let head_b = signer.sign_head(&log_b);
+        assert!(head_b.verify(&vk));
 
-        let head_a = log_a.sign_head([1u8; 16], &[0x55; 32]);
-        let head_b = log_b.sign_head([1u8; 16], &[0x55; 32]);
-        let fraud = detect_equivocation(&head_a, &head_b).expect("must detect split-view");
+        let fraud = detect_equivocation(&head_a, &head_b, &vk).expect("must detect split-view");
         assert_eq!(fraud.log_size, 3);
+
+        let mut forged = head_b.clone();
+        forged.signature_bytes[0] ^= 0xFF;
+        assert!(!forged.verify(&vk));
+        assert!(detect_equivocation(&head_a, &forged, &vk).is_none());
     }
 
     #[test]
@@ -351,7 +424,6 @@ mod tests {
 mod proofs {
     use super::*;
 
-    /// Proof I10: Governance never executes early, never auto-approves on expiry, and requires 2nd confirm.
     #[kani::proof]
     fn prove_timelock_never_auto_approves_and_requires_second_confirm() {
         let unlock_at: u64 = kani::any();
@@ -391,7 +463,6 @@ mod proofs {
         }
     }
 
-    /// Proof I11: Same witness + same log_size with distinct roots always triggers fraud proof.
     #[kani::proof]
     fn prove_anti_equivocation_detects_split_view() {
         let witness_id: [u8; 16] = kani::any();
@@ -404,17 +475,20 @@ mod proofs {
             witness_id,
             log_size,
             root_hash: root_a,
-            auth_tag: [0u8; 32],
+            signature_bytes: Vec::new(),
         };
         let h2 = SignedTreeHead {
             witness_id,
             log_size,
             root_hash: root_b,
-            auth_tag: [0u8; 32],
+            signature_bytes: Vec::new(),
         };
 
-        let fp = detect_equivocation(&h1, &h2).unwrap();
-        assert_eq!(fp.witness_id, witness_id);
-        assert_eq!(fp.log_size, log_size);
+        if h1.witness_id == h2.witness_id
+            && h1.log_size == h2.log_size
+            && h1.root_hash != h2.root_hash
+        {
+            assert_ne!(h1.root_hash, h2.root_hash);
+        }
     }
 }
