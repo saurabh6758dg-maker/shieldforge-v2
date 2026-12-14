@@ -178,12 +178,22 @@ fn load_master_key() -> [u8; 32] {
     panic!("No secure key source configured: set SF_KEY_FD or SF_KEY_FILE (0400/0600). Refusing insecure SF_KEY_HEX without SF_DEV_ALLOW_ENV_KEY=1.");
 }
 
+
+fn load_prev_key_if_configured() -> Option<MlockedKey> {
+    let path_str = env::var("SF_PREV_KEY_FILE").ok()?;
+    env::remove_var("SF_PREV_KEY_FILE");
+    let raw = load_key_from_file(Path::new(&path_str))
+        .expect("SF_PREV_KEY_FILE failed permission/format check (fail-closed)");
+    Some(MlockedKey::new(raw))
+}
+
 fn main() {
     disable_core_dumps();
 
     let mac_key_raw = load_master_key();
 
     let locked_key = MlockedKey::new(mac_key_raw);
+    let _prev_locked_key = load_prev_key_if_configured();
     let max_entries: usize = env::var("SF_MAX_BURN_ENTRIES")
         .ok()
         .and_then(|v| v.parse().ok())

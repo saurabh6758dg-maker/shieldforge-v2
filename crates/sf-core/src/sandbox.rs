@@ -43,6 +43,8 @@ const ALLOWED_SYSCALLS: &[u32] = &[
     28,  // madvise
     39,  // getpid
     43,  // accept
+    44,  // sendto
+    45,  // recvfrom
     54,  // setsockopt
     60,  // exit
     74,  // fsync
@@ -171,5 +173,50 @@ mod tests {
         assert!(!ALLOWED_SYSCALLS.contains(&59));
         assert!(!ALLOWED_SYSCALLS.contains(&257));
         assert!(!ALLOWED_SYSCALLS.contains(&41));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn seccomp_kernel_enforces_sigsys_on_blocked_syscall() {
+        let filter = build_seccomp_filter();
+        let prog = SockFprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr(),
+        };
+        let path = b"/etc/passwd\0";
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+
+        if pid == 0 {
+            let rc1 = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+            if rc1 != 0 {
+                unsafe { libc::_exit(10) };
+            }
+            let rc2 = unsafe {
+                libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &prog as *const SockFprog,
+                )
+            };
+            if rc2 != 0 {
+                unsafe { libc::_exit(11) };
+            }
+            // Allowed syscall must succeed
+            let _ = unsafe { libc::getpid() };
+            // Blocked syscall (openat / open) MUST trigger SIGSYS from kernel
+            let _ = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY) };
+            unsafe { libc::_exit(0) };
+        } else {
+            let mut status: libc::c_int = 0;
+            let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+            assert_eq!(waited, pid);
+            assert!(
+                libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
+                "expected kernel SIGSYS (31), got raw wait status={}",
+                status
+            );
+        }
     }
 }

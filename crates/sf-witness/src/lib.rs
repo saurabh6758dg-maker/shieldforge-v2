@@ -212,16 +212,17 @@ impl TransparencyLog {
     }
 }
 
-pub fn detect_equivocation(
+pub fn detect_equivocation_verified(
     a: &SignedTreeHead,
     b: &SignedTreeHead,
-    vk: &VerifyingKey<MlDsa65>,
+    a_sig_valid: bool,
+    b_sig_valid: bool,
 ) -> Option<EquivocationFraudProof> {
-    if a.witness_id == b.witness_id
+    if a_sig_valid
+        && b_sig_valid
+        && a.witness_id == b.witness_id
         && a.log_size == b.log_size
         && a.root_hash != b.root_hash
-        && a.verify(vk)
-        && b.verify(vk)
     {
         Some(EquivocationFraudProof {
             witness_id: a.witness_id,
@@ -232,6 +233,14 @@ pub fn detect_equivocation(
     } else {
         None
     }
+}
+
+pub fn detect_equivocation(
+    a: &SignedTreeHead,
+    b: &SignedTreeHead,
+    vk: &VerifyingKey<MlDsa65>,
+) -> Option<EquivocationFraudProof> {
+    detect_equivocation_verified(a, b, a.verify(vk), b.verify(vk))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,6 +478,8 @@ mod proofs {
         let log_size: u64 = kani::any();
         let root_a: [u8; 32] = kani::any();
         let root_b: [u8; 32] = kani::any();
+        let a_valid: bool = kani::any();
+        let b_valid: bool = kani::any();
         kani::assume(root_a != root_b);
 
         let h1 = SignedTreeHead {
@@ -484,11 +495,15 @@ mod proofs {
             signature_bytes: Vec::new(),
         };
 
-        if h1.witness_id == h2.witness_id
-            && h1.log_size == h2.log_size
-            && h1.root_hash != h2.root_hash
-        {
-            assert_ne!(h1.root_hash, h2.root_hash);
+        let fp = detect_equivocation_verified(&h1, &h2, a_valid, b_valid);
+        if a_valid && b_valid {
+            let proof = fp.unwrap();
+            assert_eq!(proof.witness_id, witness_id);
+            assert_eq!(proof.log_size, log_size);
+            assert_eq!(proof.root_a, root_a);
+            assert_eq!(proof.root_b, root_b);
+        } else {
+            assert!(fp.is_none());
         }
     }
 }

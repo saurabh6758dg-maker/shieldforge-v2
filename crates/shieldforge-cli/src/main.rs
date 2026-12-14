@@ -12,6 +12,7 @@ use sf_wire::hash_params;
 use sf_witness::{detect_equivocation, GovernanceProposal, ProposalState, TransparencyLog};
 use std::env;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::thread;
@@ -89,16 +90,22 @@ fn run_gateway_up(args: &[String]) {
         getrandom::fill(&mut buf).expect("OS CSPRNG failed");
         Zeroizing::new(buf)
     };
-    let key_hex = Zeroizing::new(to_hex(&*key_raw));
 
     let exe = env::current_exe().expect("current_exe failed");
     let bin_dir = exe.parent().expect("missing bin dir");
 
+    let key_path = PathBuf::from(format!("/tmp/sf-cli-key-{}.key", std::process::id()));
+    let _ = fs::remove_file(&key_path);
+    fs::write(&key_path, &*key_raw).expect("failed to write sealed keyfile");
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o400))
+        .expect("failed to chmod 0400 keyfile");
+
     let core_child = Command::new(bin_dir.join("sf-core"))
-        .env("SF_KEY_HEX", &*key_hex)
+        .env("SF_KEY_FILE", &key_path)
         .spawn()
         .expect("failed to start sf-core");
     thread::sleep(Duration::from_millis(250));
+    let _ = fs::remove_file(&key_path);
 
     let edge_child = Command::new(bin_dir.join("sf-edge"))
         .spawn()

@@ -620,3 +620,30 @@ mod entropy_tests {
         assert_eq!(broken.fill_bytes(&mut out2), Err(VaultError::RngFailure));
     }
 }
+
+/// Open dual-source hardware + OS entropy when `hwrng_path` is provided (fail-closed if device fails).
+#[cfg(not(kani))]
+pub fn open_entropy_source(hwrng_path: Option<&Path>) -> Result<Box<dyn EntropySource>, VaultError> {
+    match hwrng_path {
+        Some(path) => {
+            let hw = DeviceEntropy::open(path)?;
+            Ok(Box::new(CombinedEntropy::new(OsEntropy, hw)))
+        }
+        None => Ok(Box::new(OsEntropy)),
+    }
+}
+
+#[cfg(all(test, not(kani)))]
+mod device_entropy_tests {
+    use super::*;
+
+    #[test]
+    fn device_entropy_reads_real_char_device_and_fails_closed_on_missing() {
+        let mut src = open_entropy_source(Some(Path::new("/dev/urandom"))).unwrap();
+        let mut buf = [0u8; 64];
+        src.fill_bytes(&mut buf).unwrap();
+        assert!(buf.iter().any(|&b| b != 0));
+
+        assert!(open_entropy_source(Some(Path::new("/dev/nonexistent_hwrng_999"))).is_err());
+    }
+}
