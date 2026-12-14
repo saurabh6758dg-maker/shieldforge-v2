@@ -1,5 +1,5 @@
 use sf_cap::{
-    BoundedHashBurnLedger, CapabilityCore, GatewayOutcome, HashSubjectSet, SecretKey,
+    wal::{WalBurnLedger, WalSubjectSet}, CapabilityCore, GatewayOutcome, SecretKey,
     DEFAULT_MAX_BURN_ENTRIES, DEFAULT_RETRY_WINDOW_SECS,
 };
 use sf_wire::{SanitizedIntent, IPC_INTENT_LEN};
@@ -132,17 +132,28 @@ fn main() {
     fs::set_permissions(CORE_SOCK, fs::Permissions::from_mode(0o600))
         .expect("failed to restrict socket permissions to 0600");
 
+    let wal_dir = env::var("SF_WAL_DIR").unwrap_or_else(|_| "/tmp/sf-core-wal".to_string());
+    let burn_ledger = WalBurnLedger::open(Path::new(&wal_dir), max_entries)
+        .expect("failed to open crash-safe burn WAL (fail-closed)");
+    let frozen_set = WalSubjectSet::open(Path::new(&wal_dir))
+        .expect("failed to open crash-safe frozen-subject WAL (fail-closed)");
+    let recovered_burns = burn_ledger.recovered_count();
+    let recovered_frozen = frozen_set.recovered_count();
+
     let mut core = CapabilityCore::with_key_store(
         locked_key,
-        BoundedHashBurnLedger::new(max_entries),
-        HashSubjectSet::default(),
+        burn_ledger,
+        frozen_set,
         DEFAULT_RETRY_WINDOW_SECS,
     );
 
     eprintln!(
-        "[sf-core PID={}] Isolated core ready on {} (mlock=4KB, MADV_DONTDUMP, PR_SET_DUMPABLE=0, cap={})",
+        "[sf-core PID={}] Isolated core ready on {} (mlock=4KB, WAL={}, recovered_burns={}, recovered_frozen={}, cap={})",
         std::process::id(),
         CORE_SOCK,
+        wal_dir,
+        recovered_burns,
+        recovered_frozen,
         max_entries
     );
 

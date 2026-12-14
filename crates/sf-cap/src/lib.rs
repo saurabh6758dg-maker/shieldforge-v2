@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(not(kani))]
+pub mod wal;
+
 use std::collections::{HashMap, HashSet};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
