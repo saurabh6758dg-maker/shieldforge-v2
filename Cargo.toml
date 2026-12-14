@@ -7,6 +7,9 @@ members = [
     "crates/sf-core",
     "crates/sf-sidecar",
     "crates/sf-pqc",
+    "crates/sf-vault",
+    "crates/sf-witness",
+    "crates/shieldforge-cli",
 ]
 
 [workspace.package]

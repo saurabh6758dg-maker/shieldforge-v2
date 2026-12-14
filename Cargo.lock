@@ -839,10 +839,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "sf-vault"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "getrandom 0.4.4",
+ "libc",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "sf-wire"
 version = "0.1.0"
 dependencies = [
  "blake3",
+]
+
+[[package]]
+name = "sf-witness"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "subtle",
+]
+
+[[package]]
+name = "shieldforge-cli"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "sf-cap",
+ "sf-vault",
+ "sf-wire",
+ "sf-witness",
+ "zeroize",
 ]
 
 [[package]]
