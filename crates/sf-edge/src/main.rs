@@ -4,7 +4,7 @@ use sf_pqc::{
     ClientHandshake, ServerHandshakeState, AEAD_TAG_LEN, MLKEM1024_CT_LEN, MLKEM1024_PK_LEN,
     X25519_PK_LEN,
 };
-use sf_wire::{disarm_and_reconstruct, FRAME_LEN};
+use sf_wire::{disarm_and_reconstruct, FRAME_LEN, IPC_INTENT_LEN};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -54,7 +54,9 @@ impl IpRateLimiter {
         if map.len() >= MAX_TRACKED_IPS && !map.contains_key(&ip) {
             map.retain(|_, b| now.duration_since(b.last) < Duration::from_secs(60));
             if map.len() >= MAX_TRACKED_IPS {
-                return false;
+                if let Some((&oldest_ip, _)) = map.iter().min_by_key(|(_, b)| b.last) {
+                    map.remove(&oldest_ip);
+                }
             }
         }
         let entry = map.entry(ip).or_insert(Bucket {
@@ -73,7 +75,7 @@ impl IpRateLimiter {
     }
 }
 
-async fn query_core(ipc_bytes: [u8; 162]) -> u8 {
+async fn query_core(ipc_bytes: [u8; IPC_INTENT_LEN]) -> u8 {
     let res = timeout(IPC_DEADLINE, async {
         let mut ipc = UnixStream::connect(CORE_SOCK).await.ok()?;
         ipc.write_all(&ipc_bytes).await.ok()?;

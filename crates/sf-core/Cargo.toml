@@ -9,3 +9,4 @@ libc = "0.2"
 sf-cap = { path = "../sf-cap" }
 sf-wire = { path = "../sf-wire" }
 zeroize = "1.8"
+sf-pqc = { path = "../sf-pqc" }

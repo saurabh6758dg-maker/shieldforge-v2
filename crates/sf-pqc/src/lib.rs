@@ -130,27 +130,39 @@ impl SymmetricRatchet {
             .map_err(|_| PqcError::CryptoFailure)
     }
 
-    /// Ciphertext frame ko exact expected ratchet step par open karta hai.
+    /// Ciphertext frame ko exact expected ratchet step par open karta hai;
+    /// decrypt fail hone par ratchet state ko roll back karke stream desync se bachaata hai.
     pub fn open(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, PqcError> {
         if ciphertext.len() < AEAD_TAG_LEN {
             return Err(PqcError::InvalidLength);
         }
-        let (seq, nonce_bytes, msg_key) = self.next_message_key()?;
-        let cipher = ChaCha20Poly1305::new_from_slice(&msg_key[..])
-            .map_err(|_| PqcError::CryptoFailure)?;
-        let mut aad = [0u8; 9];
-        aad[0] = self.direction_id;
-        aad[1..9].copy_from_slice(&seq.to_be_bytes());
+        let saved_chain = self.chain_key.clone();
+        let saved_counter = self.counter;
 
-        cipher
-            .decrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| PqcError::CryptoFailure)
+        let res = (|| {
+            let (seq, nonce_bytes, msg_key) = self.next_message_key()?;
+            let cipher = ChaCha20Poly1305::new_from_slice(&msg_key[..])
+                .map_err(|_| PqcError::CryptoFailure)?;
+            let mut aad = [0u8; 9];
+            aad[0] = self.direction_id;
+            aad[1..9].copy_from_slice(&seq.to_be_bytes());
+
+            cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce_bytes),
+                    Payload {
+                        msg: ciphertext,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| PqcError::CryptoFailure)
+        })();
+
+        if res.is_err() {
+            self.chain_key = saved_chain;
+            self.counter = saved_counter;
+        }
+        res
     }
 }
 

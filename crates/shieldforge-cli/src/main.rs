@@ -11,13 +11,14 @@ use sf_vault::{
 use sf_wire::hash_params;
 use sf_witness::{detect_equivocation, GovernanceProposal, ProposalState, TransparencyLog};
 use std::env;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 fn to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -83,9 +84,16 @@ fn run_gateway_up(args: &[String]) {
         }
     }
 
-    let key_raw = if let Ok(existing) = env::var("SF_KEY_HEX") {
-        Zeroizing::new(parse_key_hex(&existing).expect("SF_KEY_HEX must be 64 hex chars"))
+    let key_raw = if env::var("SF_DEV_ALLOW_ENV_KEY").as_deref() == Ok("1") {
+        let mut existing = env::var("SF_KEY_HEX")
+            .expect("SF_KEY_HEX required when SF_DEV_ALLOW_ENV_KEY=1");
+        let parsed = parse_key_hex(&existing).expect("SF_KEY_HEX must be 64 hex chars");
+        existing.zeroize();
+        Zeroizing::new(parsed)
     } else {
+        if env::var("SF_KEY_HEX").is_ok() {
+            eprintln!("[shieldforge] ignoring SF_KEY_HEX without SF_DEV_ALLOW_ENV_KEY=1");
+        }
         let mut buf = [0u8; 32];
         getrandom::fill(&mut buf).expect("OS CSPRNG failed");
         Zeroizing::new(buf)
@@ -96,7 +104,16 @@ fn run_gateway_up(args: &[String]) {
 
     let key_path = PathBuf::from(format!("/tmp/sf-cli-key-{}.key", std::process::id()));
     let _ = fs::remove_file(&key_path);
-    fs::write(&key_path, &*key_raw).expect("failed to write sealed keyfile");
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    #[cfg(target_os = "linux")]
+    {
+        opts.custom_flags(0o400000);
+    }
+    let mut kf = opts.open(&key_path).expect("failed to atomically create 0600 keyfile");
+    kf.write_all(&*key_raw).expect("failed to write sealed keyfile");
+    kf.sync_all().expect("failed to sync sealed keyfile");
+    drop(kf);
     fs::set_permissions(&key_path, fs::Permissions::from_mode(0o400))
         .expect("failed to chmod 0400 keyfile");
 

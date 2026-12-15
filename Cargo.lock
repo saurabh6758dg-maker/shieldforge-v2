@@ -921,6 +921,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "sf-cap",
+ "sf-pqc",
  "sf-wire",
  "zeroize",
 ]
