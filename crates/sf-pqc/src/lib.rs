@@ -172,6 +172,35 @@ pub struct HybridSession {
     pub recv: SymmetricRatchet,
 }
 
+pub fn compute_handshake_mac(
+    psk: &[u8; 32],
+    srv_kem_pk: &[u8; MLKEM1024_PK_LEN],
+    srv_x25519_pk: &[u8; X25519_PK_LEN],
+    cli_kem_ct: &[u8; MLKEM1024_CT_LEN],
+    cli_x25519_pk: &[u8; X25519_PK_LEN],
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_keyed(psk);
+    h.update(b"SFv2-HYBRID-HANDSHAKE-AUTH-V1");
+    h.update(srv_kem_pk);
+    h.update(srv_x25519_pk);
+    h.update(cli_kem_ct);
+    h.update(cli_x25519_pk);
+    *h.finalize().as_bytes()
+}
+
+pub fn verify_handshake_mac(
+    psk: &[u8; 32],
+    srv_kem_pk: &[u8; MLKEM1024_PK_LEN],
+    srv_x25519_pk: &[u8; X25519_PK_LEN],
+    cli_kem_ct: &[u8; MLKEM1024_CT_LEN],
+    cli_x25519_pk: &[u8; X25519_PK_LEN],
+    tag: &[u8; 32],
+) -> bool {
+    use subtle::ConstantTimeEq;
+    let expected = compute_handshake_mac(psk, srv_kem_pk, srv_x25519_pk, cli_kem_ct, cli_x25519_pk);
+    bool::from(expected.ct_eq(tag))
+}
+
 fn derive_directional_keys(
     kem_ss: &[u8; 32],
     x25519_ss: &[u8; 32],

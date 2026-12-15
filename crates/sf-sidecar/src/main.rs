@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use sf_pqc::{
-    client_connect, HybridSession, ServerHello, AEAD_TAG_LEN, MLKEM1024_CT_LEN, MLKEM1024_PK_LEN,
-    X25519_PK_LEN,
+    client_connect, compute_handshake_mac, HybridSession, ServerHello, AEAD_TAG_LEN,
+    MLKEM1024_CT_LEN, MLKEM1024_PK_LEN, X25519_PK_LEN,
 };
 use sf_wire::{encode_frame, hash_params, FRAME_LEN, MAX_PARAMS_LEN, TOKEN_LEN};
 use std::collections::HashMap;
@@ -74,6 +74,17 @@ impl PqcEdgeClient {
             cli_buf[MLKEM1024_CT_LEN..].copy_from_slice(&cli_hs.x25519_pk);
             edge.write_all(&cli_buf).await.ok()?;
 
+            if let Some(psk) = load_edge_psk() {
+                let auth_mac = compute_handshake_mac(
+                    &psk,
+                    &kem_pk,
+                    &x25519_pk,
+                    &cli_hs.kem_ct,
+                    &cli_hs.x25519_pk,
+                );
+                edge.write_all(&auth_mac).await.ok()?;
+            }
+
             eprintln!(
                 "[sf-sidecar PID={}] PQC hybrid tunnel established -> {}",
                 std::process::id(),
@@ -86,10 +97,7 @@ impl PqcEdgeClient {
         .flatten()
     }
 
-    async fn query(&mut self, frame: &[u8; FRAME_LEN]) -> Option<(u8, u64)> {
-        if self.conn.is_none() {
-            self.conn = self.connect().await;
-        }
+    async fn query_once(&mut self, frame: &[u8; FRAME_LEN]) -> Option<(u8, u64)> {
         let (stream, session) = self.conn.as_mut()?;
 
         let Ok(ct_frame) = session.send.seal(frame) else {
@@ -124,6 +132,36 @@ impl PqcEdgeClient {
         }
         Some((pt_resp[0], session.send.counter()))
     }
+
+    async fn query(&mut self, frame: &[u8; FRAME_LEN]) -> Option<(u8, u64)> {
+        let had_existing = self.conn.is_some();
+        if !had_existing {
+            self.conn = self.connect().await;
+        }
+        if let Some(res) = self.query_once(frame).await {
+            return Some(res);
+        }
+        if had_existing {
+            self.conn = self.connect().await;
+            return self.query_once(frame).await;
+        }
+        None
+    }
+}
+
+fn load_edge_psk() -> Option<[u8; 32]> {
+    let hex = env::var("SF_EDGE_AUTH_PSK_HEX").ok()?;
+    let b = hex.trim().as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = (b[2 * i] as char).to_digit(16)? as u8;
+        let lo = (b[2 * i + 1] as char).to_digit(16)? as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
 }
 
 fn now_secs() -> u64 {
@@ -249,11 +287,10 @@ async fn write_deny(stream: &mut TcpStream) {
         .await;
 }
 
-async fn write_ok(stream: &mut TcpStream, status_hdr: &str, ratchet_step: u64, body: &[u8]) {
+async fn write_ok(stream: &mut TcpStream, status_hdr: &str, _ratchet_step: u64, body: &[u8]) {
     let hdr = format!(
-        "HTTP/1.1 200 OK\r\nX-SF-Status: {}\r\nX-SF-PQC-Ratchet-Step: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX-SF-Status: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         status_hdr,
-        ratchet_step,
         body.len()
     );
     let _ = stream.write_all(hdr.as_bytes()).await;
