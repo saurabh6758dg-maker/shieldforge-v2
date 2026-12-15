@@ -7,7 +7,8 @@ use sf_wire::{SanitizedIntent, IPC_INTENT_LEN};
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::fs::OpenOptions;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
@@ -130,7 +131,17 @@ fn now_unix_secs() -> u64 {
 
 
 fn load_key_from_file(path: &Path) -> Result<[u8; 32], String> {
-    let meta = fs::metadata(path).map_err(|e| format!("keyfile metadata error: {}", e))?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("keyfile open error (O_NOFOLLOW): {}", e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("keyfile fstat metadata error: {}", e))?;
+    if !meta.file_type().is_file() {
+        return Err("keyfile must be a regular file (fail-closed)".to_string());
+    }
     let mode = meta.permissions().mode() & 0o777;
     if (mode & 0o077) != 0 {
         return Err(format!(
@@ -138,7 +149,9 @@ fn load_key_from_file(path: &Path) -> Result<[u8; 32], String> {
             mode
         ));
     }
-    let mut raw = fs::read(path).map_err(|e| format!("keyfile read error: {}", e))?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)
+        .map_err(|e| format!("keyfile read error: {}", e))?;
     let res = if raw.len() == 32 {
         let mut out = [0u8; 32];
         out.copy_from_slice(&raw);

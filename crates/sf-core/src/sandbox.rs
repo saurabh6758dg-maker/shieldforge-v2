@@ -89,7 +89,8 @@ fn build_seccomp_filter() -> Vec<SockFilter> {
     // 3. Match against strict allowlist
     let total = ALLOWED_SYSCALLS.len();
     for (idx, &nr) in ALLOWED_SYSCALLS.iter().enumerate() {
-        let jump_to_allow = (total - idx) as u8;
+        let jump_to_allow = u8::try_from(total - idx)
+            .expect("ALLOWED_SYSCALLS exceeds BPF single-instruction jump range");
         f.push(SockFilter {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: jump_to_allow,
@@ -117,8 +118,19 @@ fn build_seccomp_filter() -> Vec<SockFilter> {
     f
 }
 
-/// Drop root privileges if SF_DROP_GID / SF_DROP_UID are configured.
+/// Drop root privileges (including supplementary groups) if SF_DROP_GID / SF_DROP_UID are set.
 pub fn drop_privileges_if_configured() {
+    let has_gid = env::var("SF_DROP_GID").is_ok();
+    let has_uid = env::var("SF_DROP_UID").is_ok();
+
+    if has_gid || has_uid {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let rc_groups = libc::setgroups(0, std::ptr::null());
+            assert_eq!(rc_groups, 0, "setgroups(0, NULL) failed (fail-closed)");
+        }
+    }
+
     if let Ok(gid_str) = env::var("SF_DROP_GID") {
         let gid: libc::gid_t = gid_str.parse().expect("SF_DROP_GID must be a valid integer");
         env::remove_var("SF_DROP_GID");

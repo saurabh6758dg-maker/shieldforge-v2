@@ -60,6 +60,9 @@ impl CapToken {
         if raw.len() != TOKEN_LEN || raw[0] != VERSION_V1 {
             return None;
         }
+        if (raw[1] & !(FLAG_SINGLE_USE | FLAG_CANARY)) != 0 {
+            return None;
+        }
         let reserved: [u8; 20] = raw[76..96].try_into().ok()?;
         if reserved != [0u8; 20] {
             return None;
@@ -250,16 +253,18 @@ impl<B: BurnLedger, S: SubjectSet, K: SecretKey> CapabilityCore<B, S, K> {
         };
         let body = token.encode_body();
         let expected_mac = self.compute_mac(&body);
-        let mut mac_valid = bool::from(expected_mac.ct_eq(&token.mac));
-        if !mac_valid {
-            if let Some(prev) = self.mac_key.prev_key_bytes() {
+        let cur_choice = expected_mac.ct_eq(&token.mac);
+        let prev_choice = match self.mac_key.prev_key_bytes() {
+            Some(prev) => {
                 let mut h = blake3::Hasher::new_keyed(prev);
                 h.update(DOMAIN_TAG);
                 h.update(&body);
                 let prev_mac = *h.finalize().as_bytes();
-                mac_valid = bool::from(prev_mac.ct_eq(&token.mac));
+                prev_mac.ct_eq(&token.mac)
             }
-        }
+            None => subtle::Choice::from(0u8),
+        };
+        let mac_valid = bool::from(cur_choice | prev_choice);
         self.decide_after_mac(&token, mac_valid, req_action, req_params_hash, now_secs)
     }
 

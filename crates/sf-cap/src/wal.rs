@@ -1,5 +1,6 @@
 use crate::{BoundedHashBurnLedger, BurnLedger, BurnRecord, HashSubjectSet, SubjectSet};
 use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -27,14 +28,31 @@ impl From<std::io::Error> for WalError {
     }
 }
 
+fn open_regular_no_follow(path: &Path, create: bool) -> Result<File, WalError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(target_os = "linux")]
+    {
+        // Linux O_NOFOLLOW (0o400000 on x86_64/aarch64)
+        opts.custom_flags(0o400000);
+    }
+    if create {
+        opts.create(true).truncate(false);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(WalError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "WAL/lock path is not a regular file",
+        )));
+    }
+    Ok(file)
+}
+
 fn acquire_lock(dir: &Path, name: &str) -> Result<File, WalError> {
     fs::create_dir_all(dir)?;
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(dir.join(name))?;
+    let lock_file = open_regular_no_follow(&dir.join(name), true)?;
     lock_file.try_lock().map_err(|_| WalError::LockBusy)?;
     Ok(lock_file)
 }
@@ -51,12 +69,7 @@ impl WalBurnLedger {
     pub fn open(dir: &Path, max_entries: usize) -> Result<Self, WalError> {
         let lock = acquire_lock(dir, "burn.lock")?;
         let path = dir.join("burn.wal");
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)?;
+        let mut file = open_regular_no_follow(&path, true)?;
 
         let mut ram = BoundedHashBurnLedger::new(max_entries);
         let mut recovered_count = 0usize;
@@ -167,12 +180,7 @@ impl WalSubjectSet {
     pub fn open(dir: &Path) -> Result<Self, WalError> {
         let lock = acquire_lock(dir, "frozen.lock")?;
         let path = dir.join("frozen.wal");
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)?;
+        let mut file = open_regular_no_follow(&path, true)?;
 
         let mut ram = HashSubjectSet::default();
         let mut recovered_count = 0usize;
